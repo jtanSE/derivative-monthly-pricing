@@ -39,6 +39,32 @@ from derivative_pricing.adaptive.engine import run_spec
 from derivative_pricing.adaptive.router import identify
 from derivative_pricing.adaptive.statement_date import statement_date
 from derivative_pricing.anomaly import Cell, row_warnings
+from derivative_pricing.blotter import (
+    BLOTTER,
+    BROKER,
+    CHOICES,
+    apply_decisions,
+    save_decisions,
+    DIGITAL_PER_BLOTTER,
+    DISCREPANCY,
+    EXPIRED,
+    LIKELY_DIGITAL,
+    MATCHED,
+    NO_ID,
+    NO_STATEMENT,
+    NOT_IN_BLOTTER,
+    NOT_IN_BROKER,
+    SIDE_BY_SIDE_COLUMNS,
+    STATUS_ORDER,
+    as_table,
+    is_blotter,
+    read_blotter,
+    reconcile_blotter,
+    scope_to_month_end,
+    side_by_side,
+    write_blotter_check_xlsx,
+    write_side_by_side_xlsx,
+)
 from derivative_pricing.ingest import screen_marks
 from derivative_pricing.output import (
     build_rows_from_marks,
@@ -766,6 +792,384 @@ def _render_option_sheet(kind: str, marks, *, as_of: str, exclusions: dict,
         g3.metric(f"{kind} trades", len(rows))
 
 
+_MISSING = "background-color: rgba(214, 39, 40, 0.12)"  # missing on one side (red)
+_BLOTTER_TINT = {
+    DISCREPANCY: _ANOMALY,
+    NO_ID: _MISSING,
+    NOT_IN_BROKER: _MISSING,
+    NOT_IN_BLOTTER: _MISSING,
+}
+_BLOTTER_COLUMNS = {
+    "Digital": st.column_config.TextColumn(width="medium"),
+    "Verification": st.column_config.TextColumn(width="medium"),
+    "Strike (blotter)": st.column_config.NumberColumn(format="%.4f"),
+    "Strike (broker)": st.column_config.NumberColumn(format="%.4f"),
+    "Contracts (blotter)": st.column_config.NumberColumn(format="localized"),
+    "Contracts (broker)": st.column_config.NumberColumn(format="localized"),
+    "Notional (blotter)": st.column_config.NumberColumn(format="localized"),
+    "Broker MTM (as reported)": st.column_config.NumberColumn(format="accounting"),
+    "Details": st.column_config.TextColumn(width="large"),
+}
+
+
+def _render_blotter_parse(display: str, blotter) -> None:
+    """Proof the blotter was read: a pass/fail line, any columns or fields the
+    comparison will lack, and every parsed trade in a collapsible table."""
+    trades = blotter.trades
+    n = len(trades)
+    if not n:
+        st.error(f"**Trade blotter read, but no trades found** — `{display}`. The header "
+                 "row was recognised, but no row below it has a trade.")
+        return
+    dated = f" · valuation date **{blotter.valuation_date}**" if blotter.valuation_date else ""
+    incomplete = blotter.incomplete
+    if blotter.missing_columns or incomplete:
+        st.warning(f"**Trade blotter parsed, with gaps** — `{display}`: **{n}** rows{dated}. "
+                   "Details below.")
+    else:
+        st.success(f"**Trade blotter parsed successfully** — `{display}`: **{n}** rows{dated}, "
+                   "every row has all the fields the comparison needs.")
+
+    ids = {t.counterparty_trade_id.strip().upper() for t in trades if t.counterparty_trade_id}
+    types = Counter(t.option_type or "Unknown type" for t in trades)
+    facts = [f"**{len(ids)}** distinct trade IDs"
+             + (f" ({n - len(ids)} extra rows are portfolio splits or multi-leg deals)"
+                if n > len(ids) else ""),
+             " · ".join(f"{k} **{v}**" for k, v in types.most_common())]
+    if blotter.verification_legend:
+        ver = Counter(t.verification for t in trades)
+        facts.append(" · ".join(f"{label} **{ver[label]}**"
+                                for label in blotter.verification_legend)
+                     + f" · not colour-marked **{ver[None]}**")
+    st.markdown("  \n".join(facts))
+    if blotter.missing_columns:
+        st.markdown("Columns not found (those fields will be blank for every row): "
+                    + ", ".join(f"`{c}`" for c in blotter.missing_columns))
+    if incomplete:
+        st.markdown(f"**{len(incomplete)}** row(s) are missing values — row "
+                    + ", ".join(f"{t.row} ({', '.join(t.missing_fields())})"
+                                for t in incomplete[:10])
+                    + (" …" if len(incomplete) > 10 else "")
+                    + ". Those terms can't be checked for them.")
+    with st.expander(f"Parsed blotter rows ({n})", expanded=True):
+        st.dataframe(
+            [{"Row": t.row,
+              "Trade ID": t.counterparty_trade_id or None,
+              "TradeNum": t.trade_num,
+              "PAM CUSIP": t.pam_cusip,
+              "Index": t.equity_index,
+              "Type": t.option_type,
+              "Long/Short": t.long_short,
+              "Expiry": t.expiry,
+              "Strike": t.strike,
+              "Contracts": t.num_contracts,
+              "Notional": t.notional,
+              "Counterparty": t.counterparty,
+              "Trade date": t.trade_date,
+              "Portfolio": t.portfolio,
+              "Verification": t.verification,
+              "Missing": ", ".join(t.missing_fields()) or None}
+             for t in trades],
+            width="stretch", hide_index=True, height=min(38 + 35 * n, 320),
+            column_config={
+                "Strike": st.column_config.NumberColumn(format="%.4f"),
+                "Contracts": st.column_config.NumberColumn(format="localized"),
+                "Notional": st.column_config.NumberColumn(format="localized"),
+            })
+
+
+def _blotter_headline(rows) -> str:
+    counts = Counter(r.status for r in rows)
+    n_digital = sum(1 for r in rows if r.likely_digital)
+    parts = [f"**{counts[DISCREPANCY]}** discrepancies ({n_digital} likely digital calls)",
+             f"**{counts[NOT_IN_BROKER]}** not in broker statement",
+             f"**{counts[NOT_IN_BLOTTER]}** not in blotter",
+             f"{counts[MATCHED]} matched"]
+    # Every blotter trade must be accounted for in the headline, or trades whose
+    # broker file wasn't dropped look like they vanished.
+    if counts[NO_ID]:
+        parts.append(f"**{counts[NO_ID]}** with no trade ID")
+    if counts[NO_STATEMENT]:
+        parts.append(f"**{counts[NO_STATEMENT]}** with no broker statement loaded")
+    if counts[EXPIRED]:
+        parts.append(f"{counts[EXPIRED]} expired")
+    return " · ".join(parts)
+
+
+def _render_blotter_scope(blotter, scope, *, as_of: str) -> None:
+    """Which blotter trades take part this month. The blotter can hold any span
+    of history; only trades live at the selected month-end -- booked on or
+    before it, not expired before it -- are compared with that month's
+    statements."""
+    msg = (f"**Using {len(scope.live)} of {scope.total} blotter rows** — the trades live at "
+           f"the month-end **{as_of}** (booked on or before it, not expired before it).")
+    if scope.excluded:
+        msg += (f" Left out: **{len(scope.booked_after)}** booked after {as_of}, "
+                f"**{len(scope.expired_before)}** expired before it.")
+    st.markdown(msg)
+    vd = blotter.valuation_date
+    if vd and vd.isoformat() != as_of:
+        if vd.isoformat() > as_of:
+            st.warning(f"**This blotter is dated {vd}, later than the month-end {as_of}.** "
+                       f"Trades booked after {as_of} are filtered out, but trades that "
+                       f"matured between {as_of} and {vd} were already dropped from this "
+                       "blotter, so they can only show as *Not in blotter* (tagged "
+                       "\"matured before the blotter's date\"). For a clean check, use the "
+                       f"blotter run for {as_of}, or change the month-end date to match it.")
+        else:
+            st.warning(f"**This blotter is dated {vd}, earlier than the month-end {as_of}.** "
+                       f"Trades booked after {vd} aren't in it yet and will show as *Not in "
+                       f"blotter*. Use the blotter run for {as_of}.")
+
+
+def _render_blotter_check(display: str, blotter, scope, rows, *, as_of: str) -> None:
+    """Trade blotter vs the broker statements loaded in this run: every trade
+    on either side gets a status, term-by-term differences are spelled out,
+    and flagged calls carry the 'Likely digital call' label. Only the blotter
+    trades live at the month-end (``scope.live``) take part."""
+    counts = Counter(r.status for r in rows)
+    digital = Counter(r.digital for r in rows)
+
+    st.caption(f"Blotter `{display}` — **{len(scope.live)}** of {scope.total} rows live at "
+               f"month-end {as_of}"
+               + (f" (blotter valuation date {blotter.valuation_date})"
+                  if blotter.valuation_date else "")
+               + ". Matched to the statements on **CounterpartyTradeID**. Rows that split "
+               "one trade across portfolios are added together first; separate legs of a "
+               "multi-leg deal are matched leg by leg. Terms are compared in the client's "
+               "view (Barclays/Nomura report from the dealer's side, so their *Short* is "
+               "our *Long*).")
+    c = st.columns(5)
+    c[0].metric("Matched", counts[MATCHED], border=True)
+    c[1].metric("Discrepancies", counts[DISCREPANCY], border=True)
+    c[2].metric("Likely digital calls", digital[LIKELY_DIGITAL], border=True,
+                help="Booked as a regular call in the blotter but its terms disagree with "
+                     "the broker — most likely a digital booked as a regular call. "
+                     f"Separately, {digital[DIGITAL_PER_BLOTTER]} trade(s) are labelled "
+                     "Digital in the blotter itself.")
+    c[3].metric("Not in broker statement", counts[NOT_IN_BROKER], border=True)
+    c[4].metric("Not in blotter", counts[NOT_IN_BLOTTER], border=True)
+    if counts[NO_STATEMENT]:
+        st.info(f"{counts[NO_STATEMENT]} blotter trade(s) belong to brokers with no "
+                "statement in this run — drop those statements to check them.")
+
+    out_path = Path(tempfile.gettempdir()) / f"blotter_check_{as_of}.xlsx"
+    write_blotter_check_xlsx(rows, out_path, as_of=as_of, blotter_file=display)
+    st.download_button(f"Download blotter check — {len(rows)} rows (.xlsx)",
+                       out_path.read_bytes(), file_name=f"blotter_check_{as_of}.xlsx",
+                       mime=XLSX_MIME, type="primary", width="stretch")
+
+    f1, f2 = st.columns([3, 1])
+    present = [s for s in STATUS_ORDER if counts[s]]
+    # No key: when a new set of files changes the statuses present, the filter
+    # resets to "everything that needs attention" instead of holding stale picks.
+    shown = f1.multiselect("Show", present, default=[s for s in present if s != MATCHED])
+    digital_filter = f2.selectbox("Digital", ["All trades", LIKELY_DIGITAL, DIGITAL_PER_BLOTTER],
+                                  key="blotter_digital_filter")
+    view = [r for r in rows if r.status in shown
+            and (digital_filter == "All trades" or r.digital == digital_filter)]
+    if not view:
+        st.caption("Nothing to show for this filter.")
+        return
+    df = pd.DataFrame(as_table(view))
+    tints = [_BLOTTER_TINT.get(r.status, "") for r in view]
+    st.dataframe(df.style.apply(lambda row: [tints[row.name]] * len(row), axis=1),
+                 width="stretch", height=420, hide_index=True,
+                 column_config=_BLOTTER_COLUMNS)
+
+
+_SBS_COLUMNS = {
+    "Result": st.column_config.TextColumn(width="medium"),
+    "Strike (broker)": st.column_config.NumberColumn(format="%.4f"),
+    "Strike (blotter)": st.column_config.NumberColumn(format="%.4f"),
+    "Contracts (broker)": st.column_config.NumberColumn(format="localized"),
+    "Contracts (blotter)": st.column_config.NumberColumn(format="localized"),
+    "MTM (Ccy)": st.column_config.NumberColumn(format="accounting"),
+}
+_SBS_VIEWS = ("All trades", "Needs attention", "Decided", "Good only")
+_DECIDED_TINT = "background-color: rgba(40, 167, 69, 0.15)"
+# Accept + Action sit right after Result so the choice and its consequence are
+# read together; Decision is what Accept edits, so it isn't shown twice.
+_SBS_ORDER = (["Trade Reference", "Result", "Accept", "Action"]
+              + [c for c in SIDE_BY_SIDE_COLUMNS
+                 if c not in ("Trade Reference", "Result", "Decision", "Action")])
+
+
+def _save_sbs_decisions(changes: dict, recs) -> None:
+    """Persist accept-blotter / accept-broker choices, then rebuild the tables
+    from the saved state (new editor keys, so no stale edits linger)."""
+    if not changes:
+        return
+    save_decisions(changes, recs)
+    st.session_state["sbs_ver"] = st.session_state.get("sbs_ver", 0) + 1
+    st.rerun()
+
+
+def _sbs_editor(recs, height, key):
+    """Side-by-side table: ⚠ + red row for a trade not in the blotter, amber
+    on exactly the broker/blotter cells whose values disagree, green once a
+    decision is recorded. Only the Accept column is editable. Returns
+    {record key: "Blotter" / "Broker" / None} for choices changed here."""
+    df = pd.DataFrame([{_FLAG_COL: "⚠" if r["Flag"] else "",
+                        **{c: r.get(c) for c in _SBS_ORDER if c != "Accept"},
+                        "Accept": r["Decision"]} for r in recs])
+    df = df[[_FLAG_COL] + _SBS_ORDER]
+
+    def _style(row):
+        rec = recs[row.name]
+        if rec["Resolved"]:
+            return [_ANOMALY if col in rec["Differs"] else _DECIDED_TINT for col in row.index]
+        if rec["Flag"]:
+            return [_MISSING] * len(row)
+        return [_ANOMALY if col in rec["Differs"] else "" for col in row.index]
+
+    cfg = {**_SBS_COLUMNS,
+           _FLAG_COL: st.column_config.TextColumn(
+               _FLAG_COL, width="small",
+               help="On the broker statement but not in the trade blotter."),
+           "Accept": st.column_config.SelectboxColumn(
+               "Accept", options=list(CHOICES), width="small",
+               help="Which side is right for this trade. **Blotter**: the booking stands, "
+                    "query the broker. **Broker**: correct the blotter to the statement "
+                    "(or add the trade). Clear the cell to undo. Ignored on ✓ Good trades."),
+           "Action": st.column_config.TextColumn("Action", width="large")}
+    edited = st.data_editor(df.style.apply(_style, axis=1), width="stretch", height=height,
+                            hide_index=True, column_config=cfg, key=key,
+                            disabled=[c for c in df.columns if c != "Accept"])
+    changes = {}
+    for rec, val in zip(recs, edited["Accept"]):
+        val = val if val in CHOICES else None
+        if not rec["Good"] and val != rec["Decision"]:
+            changes[rec["Key"]] = val
+    return changes
+
+
+def _render_side_by_side(display: str, recs, *, as_of: str) -> None:
+    """Every broker statement trade next to its blotter booking (``recs`` from
+    blotter.side_by_side), sectioned per broker like the Call/Put sheets.
+    Flagged (⚠, red): on the statement but not in the blotter. Amber cells: the
+    terms that differ. ✓ Good: nothing to change."""
+    if not recs:
+        st.info("No broker statement trades to compare.")
+        return
+    n_flag = sum(1 for r in recs if r["Flag"])
+    n_good = sum(1 for r in recs if r["Good"])
+    n_diff = len(recs) - n_good - n_flag
+    n_done = sum(1 for r in recs if r["Resolved"])
+    n_open = len(recs) - n_good - n_done
+
+    st.caption(f"Each broker statement trade beside its booking in the blotter `{display}`. "
+               "**⚠ red rows** are on a statement but not in the blotter. **Amber cells** "
+               "are the terms that differ. **✓ Good** trades match and need no change. "
+               "Long/Short is shown in the client's view for both sides. For any difference, "
+               "pick which side is right in the **Accept** column — **Blotter** or **Broker** "
+               "— and the row turns green with the follow-up in **Action**. Choices are saved "
+               f"for month-end {as_of}.")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Statement trades", len(recs), border=True)
+    c2.metric("✓ Good", n_good, border=True, help="In the blotter, every term agrees.")
+    c3.metric("Differ", n_diff, border=True,
+              help="In the blotter, but one or more terms disagree (amber cells).")
+    c4.metric("⚠ Not in blotter", n_flag, border=True,
+              help="On a broker statement, but no blotter row has this trade ID.")
+    c5.metric("Decided", f"{n_done} / {n_done + n_open}", border=True,
+              help="Differences and missing trades with a Blotter / Broker choice recorded.")
+
+    out_path = Path(tempfile.gettempdir()) / f"broker_vs_blotter_{as_of}.xlsx"
+    write_side_by_side_xlsx(recs, out_path, as_of=as_of, blotter_file=display)
+    st.download_button(f"Download broker vs blotter — {len(recs)} trades, with decisions "
+                       "(.xlsx)",
+                       out_path.read_bytes(), file_name=f"broker_vs_blotter_{as_of}.xlsx",
+                       mime=XLSX_MIME, type="primary", width="stretch")
+    view = st.segmented_control("Show", _SBS_VIEWS, default=_SBS_VIEWS[0],
+                                key="sbs_view") or _SBS_VIEWS[0]
+    ver = st.session_state.get("sbs_ver", 0)
+
+    st.divider()
+    groups: dict[str, list] = {}
+    for r in recs:
+        groups.setdefault(r["Broker"], []).append(r)
+    for broker, brecs in groups.items():
+        b_flag = [r for r in brecs if r["Flag"]]
+        b_good = sum(1 for r in brecs if r["Good"])
+        b_diff = len(brecs) - b_good - len(b_flag)
+        b_done = [r for r in brecs if r["Resolved"]]
+        b_open = [r for r in brecs if not r["Good"] and not r["Resolved"]]
+        if view == "Needs attention":
+            shown = b_open
+        elif view == "Decided":
+            shown = b_done
+        elif view == "Good only":
+            shown = [r for r in brecs if r["Good"]]
+        else:
+            # Open flags first, then open differences, then decided, then good --
+            # what needs a human on top.
+            shown = sorted(brecs, key=lambda r: (r["Good"], r["Resolved"], not r["Flag"]))
+        with st.container(border=True):
+            badges = f"  :blue-badge[{len(brecs)} trades]  :green-badge[✓ {b_good} good]"
+            if b_diff:
+                badges += f"  :orange-badge[{b_diff} differ]"
+            if b_flag:
+                badges += f"  :red-badge[⚠ {len(b_flag)} not in blotter]"
+            if b_done:
+                badges += f"  :green-badge[{len(b_done)} decided]"
+            st.markdown(f"#### {broker}{badges}")
+            if b_open or b_done:
+                # Bulk choices for this broker: e.g. accept the broker's rounding
+                # on every open Barclays difference in one click.
+                k1, k2, k3 = st.columns(3)
+                if k1.button(f"Accept blotter for all {len(b_open)} open", key=f"sbs_bl_{broker}",
+                             disabled=not b_open, width="stretch"):
+                    _save_sbs_decisions({r["Key"]: BLOTTER for r in b_open}, recs)
+                if k2.button(f"Accept broker for all {len(b_open)} open", key=f"sbs_br_{broker}",
+                             disabled=not b_open, width="stretch"):
+                    _save_sbs_decisions({r["Key"]: BROKER for r in b_open}, recs)
+                if k3.button(f"Clear {len(b_done)} decision(s)", key=f"sbs_clr_{broker}",
+                             disabled=not b_done, width="stretch"):
+                    _save_sbs_decisions({r["Key"]: None for r in b_done}, recs)
+            if shown:
+                changes = _sbs_editor(shown, height=min(38 + 35 * len(shown), 300),
+                                      key=f"sbs_ed_{broker}_{view}_{ver}")
+                _save_sbs_decisions(changes, recs)
+            else:
+                st.caption("No trades for this filter.")
+            missing_mtm = sum(r["MTM (Ccy)"] for r in b_flag)
+            st.markdown(f"**Good** {b_good} · **Differ** {b_diff} · **Not in blotter** "
+                        f"{len(b_flag)}" + (f" — MTM (Ccy) of trades not in blotter: "
+                                            f"**{missing_mtm:,.2f}**" if b_flag else ""))
+            if b_flag:
+                with st.expander(f"Not in the trade blotter — {broker} ({len(b_flag)})"):
+                    st.caption("On this broker's statement, but no blotter row carries the "
+                               "trade ID. Either the trade was never booked in the blotter, "
+                               "or it was booked under a different ID.")
+                    st.dataframe([{"Trade Reference": r["Trade Reference"],
+                                   "Call/Put": r["Call/Put"],
+                                   "Strike": r["Strike (broker)"],
+                                   "Expiry": r["Expiry (broker)"],
+                                   "Contracts": r["Contracts (broker)"],
+                                   "MTM (Ccy)": r["MTM (Ccy)"]} for r in b_flag],
+                                 width="stretch", hide_index=True)
+
+    with st.container(border=True):
+        st.markdown("#### All brokers")
+        g1, g2, g3, g4 = st.columns(4)
+        g1.metric("✓ Good", n_good)
+        g2.metric("Differ", n_diff)
+        g3.metric("⚠ Not in blotter", n_flag,
+                  help=f"MTM (Ccy): {sum(r['MTM (Ccy)'] for r in recs if r['Flag']):,.2f}")
+        g4.metric("Still to decide", n_open)
+        done = [r for r in recs if r["Resolved"]]
+        if done:
+            fixes = [r for r in done if r["Decision"] == BROKER]
+            queries = [r for r in done if r["Decision"] == BLOTTER]
+            with st.expander(f"Follow-ups from decisions — {len(fixes)} blotter correction(s), "
+                             f"{len(queries)} broker query(ies)"):
+                st.dataframe([{"Broker": r["Broker"], "Trade Reference": r["Trade Reference"],
+                               "Accept": r["Decision"], "Action": r["Action"]}
+                              for r in fixes + queries],
+                             width="stretch", hide_index=True)
+
+
 single_tab, month_tab = st.tabs(["Check one statement", "Month-end close"])
 
 # ----------------------------------------------------------------------------
@@ -844,8 +1248,9 @@ with single_tab:
 
 # ----------------------------------------------------------------------------
 with month_tab:
-    st.caption("**1.** Drop ALL broker statements  ·  **2.** Confirm the month-end date  ·  "
-               "**3.** Review each broker section  ·  **4.** Download the ALIC sheets.")
+    st.caption("**1.** Drop ALL broker statements (and the trade blotter, if checking it)  ·  "
+               "**2.** Confirm the month-end date  ·  **3.** Review each broker section  ·  "
+               "**4.** Download the ALIC sheets.")
 
     # The uploader comes BEFORE the date so the date can be read from the files
     # rather than typed. This used to default to a hard-coded 2026-03-31, which
@@ -853,13 +1258,45 @@ with month_tab:
     # maturity screen compared every expiry against the wrong day and found
     # nothing matured. The statements all state their own valuation date.
     extra = st.file_uploader(
-        "Drag broker statements here — or click to browse (multiple at once)",
+        "Drag broker statements and the trade blotter here — or click to browse "
+        "(multiple at once)",
         type=["xls", "xlsx"], accept_multiple_files=True,
         key=f"month_{st.session_state.get('_upload_gen', 0)}",
-        help="Drag one or more .xls/.xlsx files straight from your file explorer.",
+        help="Drag one or more .xls/.xlsx files straight from your file explorer. "
+             "The trade blotter is recognised by its header row and checked against "
+             "the statements.",
     )
 
     sources = [("upload", _save_temp(f), f.name) for f in (extra or [])]
+    # The trade blotter shares the drop zone but is not a broker statement:
+    # pull it out BEFORE date detection and format identification, otherwise it
+    # would be reported as an unknown format and sent for parser drafting.
+    blotters = [(name, path) for _, path, name in sources if is_blotter(path)]
+    blotter_paths = {path for _, path in blotters}
+    sources = [s for s in sources if s[1] not in blotter_paths]
+
+    # The blotter's parse result goes at the top, straight under the drop zone,
+    # so the user sees it was read (and how well) before anything else -- even
+    # with no statements dropped yet. The match headline is written into
+    # blotter_summary further down, once the statements have been parsed.
+    blotter = blotter_summary = blotter_scope_box = scope = None
+    if blotters:
+        b_display, b_path = blotters[0]
+        with st.container(border=True):
+            try:
+                blotter = read_blotter(b_path)
+            except Exception as e:  # noqa: BLE001
+                st.error(f"**Trade blotter could not be read** — `{b_display}`: {e}")
+            else:
+                _render_blotter_parse(b_display, blotter)
+                # Filled once the month-end date is known (it's picked below).
+                blotter_scope_box = st.empty()
+                blotter_summary = st.empty()
+                blotter_summary.caption("Waiting for broker statements to match against.")
+            if len(blotters) > 1:
+                st.warning("More than one trade blotter dropped — using "
+                           f"`{b_display}` only. Ignored: "
+                           + ", ".join(f"`{name}`" for name, _ in blotters[1:]))
 
     stated_dates = _stated_dates([p for _, p, *_ in sources])
     detected = Counter(stated_dates.values()).most_common(1)[0][0] if stated_dates else None
@@ -897,6 +1334,13 @@ with month_tab:
             st.info("Not every statement agrees on the date (this can be legitimate — a "
                     "broker may close a day early): "
                     + ", ".join(f"**{b}** {d}" for b, d in sorted(odd.items())))
+
+    # Only the blotter trades live at the chosen month-end are tested against
+    # that month's statements; the rest are listed as left out, not dropped.
+    if blotter is not None and blotter.trades:
+        scope = scope_to_month_end(blotter.trades, as_of)
+        with blotter_scope_box.container():
+            _render_blotter_scope(blotter, scope, as_of=as_of)
 
     all_marks, loaded, errors, dupes = [], [], [], []
     onboardables: list[tuple[str, Path]] = []
@@ -997,9 +1441,14 @@ with month_tab:
             st.warning(f"**Unknown format** — {names}. Drafting a parser for your review…")
 
     if not all_marks and not onboardables and not drifted_hard and not drifted_soft:
-        st.info("**Drop broker statements above to build the combined sheet.**  "
-                "You can drop every file at once; each broker gets its own section "
-                "with an F7 subtotal, plus the F8 grand total and download buttons.")
+        if blotters:
+            st.info("**Now drop the broker statements.** Each blotter trade will be "
+                    "matched to its broker's statement with every discrepancy labelled.")
+        else:
+            st.info("**Drop broker statements above to build the combined sheet.**  "
+                    "You can drop every file at once; each broker gets its own section "
+                    "with an F7 subtotal, plus the F8 grand total and download buttons. "
+                    "Add the trade blotter to check it against the statements.")
         _halt()
 
     if all_marks:
@@ -1027,14 +1476,73 @@ with month_tab:
         # lands in.
         call_marks, put_marks = split_marks_by_option_type(marks_for_output)
         exclusions = load_exclusions()
-        calls_tab, puts_tab = st.tabs(
-            [f"Call options ({len(call_marks)})", f"Put options ({len(put_marks)})"])
+        labels = [f"Call options ({len(call_marks)})", f"Put options ({len(put_marks)})"]
+        blotter_rows = None
+        if scope is not None:
+            # Compared against every screened statement row (calls AND puts,
+            # manual exclusions included): an excluded trade is still a real
+            # trade the blotter should agree with. Blotter side: only the
+            # trades live at the month-end.
+            blotter_rows = reconcile_blotter(scope.live, marks_for_output, as_of)
+            live_refs = {t.counterparty_trade_id.strip().upper() for t in scope.live}
+            out_of_scope = {}
+            for t in scope.booked_after:
+                out_of_scope.setdefault(t.counterparty_trade_id.strip().upper(),
+                                        f"blotter books it on {t.trade_date}, after month-end")
+            for t in scope.expired_before:
+                out_of_scope.setdefault(t.counterparty_trade_id.strip().upper(),
+                                        f"blotter has it expiring {t.expiry}, before month-end")
+            out_of_scope = {k: v for k, v in out_of_scope.items() if k and k not in live_refs}
+            later_blotter = (blotter.valuation_date
+                             if blotter.valuation_date and blotter.valuation_date.isoformat() > as_of
+                             else None)
+            # Counted per statement row, as the tab shows them (one trade ID can
+            # sit on several statement rows).
+            sbs_recs = side_by_side(marks_for_output, blotter_rows,
+                                    blotter_date=later_blotter, out_of_scope=out_of_scope)
+            apply_decisions(sbs_recs, as_of)
+            n_missing = sum(1 for r in sbs_recs if r["Flag"])
+            n_matured = sum(1 for r in sbs_recs if r["Matured"])
+            n_open = sum(1 for r in sbs_recs if not r["Good"] and not r["Resolved"])
+            labels.append(f"⚠ Broker vs blotter ({n_open} to decide)" if n_open
+                          else "✓ Broker vs blotter")
+            n_flag = sum(1 for r in blotter_rows if r.status != MATCHED)
+            labels.append(f"⚠ Trade blotter check ({n_flag} flagged)" if n_flag
+                          else "Trade blotter check")
+            blotter_summary.markdown(
+                f"**Matched against the statements:** {_blotter_headline(blotter_rows)}.  \n"
+                + (f"Of the {n_missing} statement trades not in the blotter, **{n_matured}** "
+                   f"matured before the blotter's date {later_blotter} — expected with a "
+                   "later blotter.  \n" if n_matured else "")
+                + "Each statement trade beside its blotter booking: **Broker vs blotter** tab. "
+                "Every discrepancy, both directions: **Trade blotter check** tab.")
+        # Tab labels carry live counts ("12 to decide"), and a label change
+        # makes Streamlit forget the open tab -- every Accept choice would bounce
+        # the user back to Call options. Track the open tab by its slot and move
+        # the selection to that slot's new label before the tabs are built.
+        slots = ["calls", "puts", "sbs", "check"][:len(labels)]
+        label_of = dict(zip(slots, labels))
+        prev_slot = st.session_state.get("_month_tab_slots", {}).get(
+            st.session_state.get("month_tabs"))
+        if prev_slot in label_of:
+            st.session_state["month_tabs"] = label_of[prev_slot]
+        elif "month_tabs" in st.session_state:
+            del st.session_state["month_tabs"]
+        st.session_state["_month_tab_slots"] = {lab: s for s, lab in label_of.items()}
+        calls_tab, puts_tab, *blotter_tabs = st.tabs(labels, key="month_tabs",
+                                                     on_change="rerun")
         with calls_tab:
             _render_option_sheet("Call", call_marks, as_of=as_of,
                                  exclusions=exclusions, primary=True)
         with puts_tab:
             _render_option_sheet("Put", put_marks, as_of=as_of,
                                  exclusions=exclusions, primary=False)
+        if blotter_tabs:
+            sbs_tab, check_tab = blotter_tabs
+            with sbs_tab:
+                _render_side_by_side(blotters[0][0], sbs_recs, as_of=as_of)
+            with check_tab:
+                _render_blotter_check(blotters[0][0], blotter, scope, blotter_rows, as_of=as_of)
 
     # Onboard unknown formats LAST, so everything above rendered first; the
     # results appear in the flagged section created near the top of the tab.

@@ -29,6 +29,8 @@ data/*/
 # Local runtime state — the AI-onboarding token/cost meter's running totals.
 # Per-machine, not source; regenerated on first use.
 data/usage_totals.json
+# Analyst accept-blotter / accept-broker decisions: real trade IDs, stay local.
+data/blotter_decisions.json
 
 # Written by start-app.cmd when startup fails, so the message survives the
 # window closing. Per-machine diagnostic, not source.
